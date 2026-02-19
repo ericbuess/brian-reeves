@@ -1,0 +1,1010 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <title>PONG</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #000;
+      overscroll-behavior: none;
+      -webkit-overflow-scrolling: auto;
+      touch-action: none;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      -webkit-touch-callout: none;
+      -webkit-user-select: none;
+      user-select: none;
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="pong"></canvas>
+  <script>
+    // ============================================
+    // SECTION 1: CONSTANTS & CONFIGURATION
+    // ============================================
+    const CONFIG = {
+      COURT_WIDTH: 800,
+      COURT_HEIGHT: 600,
+
+      PADDLE_WIDTH: 14,
+      PADDLE_HEIGHT: 90,
+      PADDLE_MARGIN: 30,
+      PADDLE_SPEED: 7,
+
+      BALL_SIZE: 12,
+      BALL_INITIAL_SPEED: 5,
+      BALL_SPEED_INCREMENT: 0.25,
+      BALL_MAX_SPEED: 11,
+
+      WIN_SCORE: 11,
+
+      AI_REACTION_SPEED: 0.045,
+      AI_ERROR_MARGIN: 35,
+
+      CENTER_LINE_DASH: [12, 8],
+      BORDER_WIDTH: 4,
+
+      SERVE_DELAY_MS: 800,
+      TARGET_FPS: 60,
+    };
+
+    // Bitmap digit patterns (3x5 grid, 1 = filled, 0 = empty)
+    const DIGIT_PATTERNS = [
+      [1,1,1, 1,0,1, 1,0,1, 1,0,1, 1,1,1], // 0
+      [0,1,0, 1,1,0, 0,1,0, 0,1,0, 1,1,1], // 1
+      [1,1,1, 0,0,1, 1,1,1, 1,0,0, 1,1,1], // 2
+      [1,1,1, 0,0,1, 1,1,1, 0,0,1, 1,1,1], // 3
+      [1,0,1, 1,0,1, 1,1,1, 0,0,1, 0,0,1], // 4
+      [1,1,1, 1,0,0, 1,1,1, 0,0,1, 1,1,1], // 5
+      [1,1,1, 1,0,0, 1,1,1, 1,0,1, 1,1,1], // 6
+      [1,1,1, 0,0,1, 0,1,0, 0,1,0, 0,1,0], // 7
+      [1,1,1, 1,0,1, 1,1,1, 1,0,1, 1,1,1], // 8
+      [1,1,1, 1,0,1, 1,1,1, 0,0,1, 1,1,1], // 9
+    ];
+
+    // ============================================
+    // SECTION 2: SOUND ENGINE (Web Audio API)
+    // ============================================
+    const Sound = {
+      audioCtx: null,
+      enabled: true,
+
+      ensureContext() {
+        if (!this.audioCtx) {
+          this.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        if (this.audioCtx.state === 'suspended') {
+          this.audioCtx.resume();
+        }
+      },
+
+      playTone(frequency, duration, volume) {
+        if (!this.enabled) return;
+        try {
+          this.ensureContext();
+          const osc = this.audioCtx.createOscillator();
+          const gain = this.audioCtx.createGain();
+          osc.type = 'square';
+          osc.frequency.value = frequency;
+          gain.gain.setValueAtTime(volume || 0.25, this.audioCtx.currentTime);
+          gain.gain.exponentialRampToValueAtTime(0.001, this.audioCtx.currentTime + duration);
+          osc.connect(gain);
+          gain.connect(this.audioCtx.destination);
+          osc.start(this.audioCtx.currentTime);
+          osc.stop(this.audioCtx.currentTime + duration);
+        } catch (e) {
+          // Silently fail if audio not available
+        }
+      },
+
+      paddleHit()  { this.playTone(440, 0.1, 0.25); },
+      wallBounce() { this.playTone(330, 0.08, 0.2); },
+      score()      { this.playTone(200, 0.4, 0.3); },
+      menuSelect() { this.playTone(660, 0.1, 0.2); },
+    };
+
+    // ============================================
+    // SECTION 3: INPUT MANAGER (Keyboard + Touch)
+    // ============================================
+    const Input = {
+      leftPaddleTarget: null,
+      rightPaddleTarget: null,
+      keys: {},
+      activeTouches: {},
+      menuTapCallback: null,
+      anyTapCallback: null,
+
+      init() {
+        window.addEventListener('keydown', (e) => {
+          this.keys[e.code] = true;
+          if (e.code === 'Escape') {
+            e.preventDefault();
+          }
+        });
+        window.addEventListener('keyup', (e) => {
+          this.keys[e.code] = false;
+        });
+
+        const canvas = Renderer.canvas;
+        canvas.addEventListener('touchstart', (e) => this.handleTouch(e), { passive: false });
+        canvas.addEventListener('touchmove', (e) => this.handleTouch(e), { passive: false });
+        canvas.addEventListener('touchend', (e) => this.handleTouchEnd(e), { passive: false });
+        canvas.addEventListener('touchcancel', (e) => this.handleTouchEnd(e), { passive: false });
+
+        // Mouse support for desktop testing
+        canvas.addEventListener('mousedown', (e) => this.handleMouse(e));
+        canvas.addEventListener('mousemove', (e) => {
+          if (e.buttons === 1) this.handleMouse(e);
+        });
+        canvas.addEventListener('mouseup', () => {
+          this.leftPaddleTarget = null;
+          this.rightPaddleTarget = null;
+        });
+      },
+
+      handleMouse(e) {
+        Sound.ensureContext();
+        const logical = Renderer.screenToLogical(e.clientX, e.clientY);
+
+        if (this.anyTapCallback) {
+          this.anyTapCallback(logical.x, logical.y);
+          return;
+        }
+        if (this.menuTapCallback) {
+          this.menuTapCallback(logical.x, logical.y);
+          return;
+        }
+
+        if (logical.x < CONFIG.COURT_WIDTH / 2) {
+          this.leftPaddleTarget = logical.y;
+        } else {
+          this.rightPaddleTarget = logical.y;
+        }
+      },
+
+      handleTouch(e) {
+        e.preventDefault();
+        Sound.ensureContext();
+
+        let handledCallback = false;
+        for (const touch of e.changedTouches) {
+          const logical = Renderer.screenToLogical(touch.clientX, touch.clientY);
+
+          if (e.type === 'touchstart') {
+            if (this.anyTapCallback) {
+              this.anyTapCallback(logical.x, logical.y);
+              handledCallback = true;
+              continue;
+            }
+            if (this.menuTapCallback) {
+              this.menuTapCallback(logical.x, logical.y);
+              handledCallback = true;
+              continue;
+            }
+          }
+
+          const side = logical.x < CONFIG.COURT_WIDTH / 2 ? 'left' : 'right';
+          this.activeTouches[touch.identifier] = {
+            side: side,
+            logicalY: logical.y,
+          };
+        }
+
+        if (!handledCallback) {
+          this.updatePaddleTargets();
+        }
+      },
+
+      handleTouchEnd(e) {
+        e.preventDefault();
+        for (const touch of e.changedTouches) {
+          delete this.activeTouches[touch.identifier];
+        }
+        this.updatePaddleTargets();
+      },
+
+      updatePaddleTargets() {
+        this.leftPaddleTarget = null;
+        this.rightPaddleTarget = null;
+        for (const id in this.activeTouches) {
+          const t = this.activeTouches[id];
+          if (t.side === 'left') this.leftPaddleTarget = t.logicalY;
+          if (t.side === 'right') this.rightPaddleTarget = t.logicalY;
+        }
+      },
+
+      isUp(side) {
+        if (side === 'left') return this.keys['KeyW'] || false;
+        return this.keys['ArrowUp'] || false;
+      },
+
+      isDown(side) {
+        if (side === 'left') return this.keys['KeyS'] || false;
+        return this.keys['ArrowDown'] || false;
+      },
+
+      consumeKey(code) {
+        if (this.keys[code]) {
+          this.keys[code] = false;
+          return true;
+        }
+        return false;
+      },
+    };
+
+    // ============================================
+    // SECTION 4: GAME OBJECTS (Ball, Paddle)
+    // ============================================
+    const Ball = {
+      x: 0,
+      y: 0,
+      vx: 0,
+      vy: 0,
+      size: CONFIG.BALL_SIZE,
+      speed: CONFIG.BALL_INITIAL_SPEED,
+      active: false,
+
+      reset(direction) {
+        this.x = CONFIG.COURT_WIDTH / 2;
+        this.y = CONFIG.COURT_HEIGHT / 2;
+        this.speed = CONFIG.BALL_INITIAL_SPEED;
+        const angle = (Math.random() - 0.5) * (Math.PI / 4);
+        this.vx = Math.cos(angle) * this.speed * direction;
+        this.vy = Math.sin(angle) * this.speed;
+        this.active = false;
+      },
+
+      update() {
+        if (!this.active) return;
+
+        this.x += this.vx;
+        this.y += this.vy;
+
+        const half = this.size / 2;
+        const topBound = CONFIG.BORDER_WIDTH;
+        const bottomBound = CONFIG.COURT_HEIGHT - CONFIG.BORDER_WIDTH;
+
+        if (this.y - half <= topBound) {
+          this.y = topBound + half;
+          this.vy = Math.abs(this.vy);
+          Sound.wallBounce();
+        }
+        if (this.y + half >= bottomBound) {
+          this.y = bottomBound - half;
+          this.vy = -Math.abs(this.vy);
+          Sound.wallBounce();
+        }
+      },
+    };
+
+    function createPaddle(side) {
+      const x = side === 'left'
+        ? CONFIG.PADDLE_MARGIN
+        : CONFIG.COURT_WIDTH - CONFIG.PADDLE_MARGIN - CONFIG.PADDLE_WIDTH;
+      return {
+        side,
+        x,
+        y: CONFIG.COURT_HEIGHT / 2 - CONFIG.PADDLE_HEIGHT / 2,
+        width: CONFIG.PADDLE_WIDTH,
+        height: CONFIG.PADDLE_HEIGHT,
+
+        moveToward(targetY) {
+          const center = this.y + this.height / 2;
+          const diff = targetY - center;
+          const maxMove = CONFIG.PADDLE_SPEED * 1.5;
+          if (Math.abs(diff) < maxMove) {
+            this.y += diff;
+          } else {
+            this.y += Math.sign(diff) * maxMove;
+          }
+          this.clamp();
+        },
+
+        moveBy(delta) {
+          this.y += delta;
+          this.clamp();
+        },
+
+        clamp() {
+          const top = CONFIG.BORDER_WIDTH;
+          const bottom = CONFIG.COURT_HEIGHT - CONFIG.BORDER_WIDTH - this.height;
+          this.y = Math.max(top, Math.min(bottom, this.y));
+        },
+
+        reset() {
+          this.y = CONFIG.COURT_HEIGHT / 2 - this.height / 2;
+        },
+
+        centerY() {
+          return this.y + this.height / 2;
+        },
+      };
+    }
+
+    function checkPaddleCollision(ball, paddle) {
+      const bHalf = ball.size / 2;
+      const bLeft = ball.x - bHalf;
+      const bRight = ball.x + bHalf;
+      const bTop = ball.y - bHalf;
+      const bBottom = ball.y + bHalf;
+
+      const pLeft = paddle.x;
+      const pRight = paddle.x + paddle.width;
+      const pTop = paddle.y;
+      const pBottom = paddle.y + paddle.height;
+
+      if (bRight >= pLeft && bLeft <= pRight && bBottom >= pTop && bTop <= pBottom) {
+        const relativeHit = (ball.y - paddle.centerY()) / (paddle.height / 2);
+        const clampedHit = Math.max(-1, Math.min(1, relativeHit));
+        const maxAngle = Math.PI / 3;
+        const bounceAngle = clampedHit * maxAngle;
+
+        ball.speed = Math.min(ball.speed + CONFIG.BALL_SPEED_INCREMENT, CONFIG.BALL_MAX_SPEED);
+
+        const direction = paddle.side === 'left' ? 1 : -1;
+        ball.vx = Math.cos(bounceAngle) * ball.speed * direction;
+        ball.vy = Math.sin(bounceAngle) * ball.speed;
+
+        if (paddle.side === 'left') {
+          ball.x = pRight + bHalf;
+        } else {
+          ball.x = pLeft - bHalf;
+        }
+
+        Sound.paddleHit();
+        return true;
+      }
+      return false;
+    }
+
+    // ============================================
+    // SECTION 5: AI CONTROLLER
+    // ============================================
+    const AI = {
+      targetY: CONFIG.COURT_HEIGHT / 2,
+      reactionTimer: 0,
+      errorOffset: 0,
+
+      reset() {
+        this.targetY = CONFIG.COURT_HEIGHT / 2;
+        this.reactionTimer = 0;
+        this.errorOffset = 0;
+      },
+
+      update(ball, paddle) {
+        if (ball.vx <= 0) {
+          this.targetY += (CONFIG.COURT_HEIGHT / 2 - this.targetY) * 0.02;
+        } else {
+          this.reactionTimer++;
+          if (this.reactionTimer > 12) {
+            this.reactionTimer = 0;
+            const predicted = this.predictBallY(ball, paddle.x);
+            this.errorOffset = (Math.random() - 0.5) * CONFIG.AI_ERROR_MARGIN * 2;
+            this.targetY = predicted + this.errorOffset;
+          }
+        }
+
+        const center = paddle.centerY();
+        const diff = this.targetY - center;
+        paddle.moveBy(diff * CONFIG.AI_REACTION_SPEED);
+      },
+
+      predictBallY(ball, targetX) {
+        let x = ball.x;
+        let y = ball.y;
+        let vy = ball.vy;
+        const vx = ball.vx;
+
+        if (vx <= 0) return CONFIG.COURT_HEIGHT / 2;
+
+        const topBound = CONFIG.BORDER_WIDTH + ball.size / 2;
+        const bottomBound = CONFIG.COURT_HEIGHT - CONFIG.BORDER_WIDTH - ball.size / 2;
+
+        let iterations = 0;
+        while (x < targetX && iterations < 500) {
+          x += vx;
+          y += vy;
+          if (y <= topBound) {
+            y = topBound;
+            vy = Math.abs(vy);
+          }
+          if (y >= bottomBound) {
+            y = bottomBound;
+            vy = -Math.abs(vy);
+          }
+          iterations++;
+        }
+        return y;
+      },
+    };
+
+    // ============================================
+    // SECTION 6: RENDERER
+    // ============================================
+    const Renderer = {
+      canvas: null,
+      ctx: null,
+      scale: 1,
+      offsetX: 0,
+      offsetY: 0,
+
+      init() {
+        this.canvas = document.getElementById('pong');
+        this.ctx = this.canvas.getContext('2d');
+        this.resize();
+        window.addEventListener('resize', () => this.resize());
+        window.addEventListener('orientationchange', () => {
+          setTimeout(() => this.resize(), 100);
+        });
+      },
+
+      resize() {
+        const dpr = window.devicePixelRatio || 1;
+        this.canvas.width = window.innerWidth * dpr;
+        this.canvas.height = window.innerHeight * dpr;
+
+        const scaleX = this.canvas.width / CONFIG.COURT_WIDTH;
+        const scaleY = this.canvas.height / CONFIG.COURT_HEIGHT;
+        this.scale = Math.min(scaleX, scaleY);
+
+        this.offsetX = (this.canvas.width - CONFIG.COURT_WIDTH * this.scale) / 2;
+        this.offsetY = (this.canvas.height - CONFIG.COURT_HEIGHT * this.scale) / 2;
+      },
+
+      screenToLogical(screenX, screenY) {
+        const dpr = window.devicePixelRatio || 1;
+        const x = (screenX * dpr - this.offsetX) / this.scale;
+        const y = (screenY * dpr - this.offsetY) / this.scale;
+        return { x, y };
+      },
+
+      beginFrame() {
+        const ctx = this.ctx;
+        ctx.fillStyle = '#000';
+        ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+        ctx.save();
+        ctx.translate(this.offsetX, this.offsetY);
+        ctx.scale(this.scale, this.scale);
+      },
+
+      endFrame() {
+        this.ctx.restore();
+      },
+
+      drawCourt() {
+        const ctx = this.ctx;
+
+        // Top and bottom borders
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(0, 0, CONFIG.COURT_WIDTH, CONFIG.BORDER_WIDTH);
+        ctx.fillRect(0, CONFIG.COURT_HEIGHT - CONFIG.BORDER_WIDTH, CONFIG.COURT_WIDTH, CONFIG.BORDER_WIDTH);
+
+        // Center dashed line
+        ctx.strokeStyle = '#fff';
+        ctx.lineWidth = 3;
+        ctx.setLineDash(CONFIG.CENTER_LINE_DASH);
+        ctx.beginPath();
+        ctx.moveTo(CONFIG.COURT_WIDTH / 2, CONFIG.BORDER_WIDTH);
+        ctx.lineTo(CONFIG.COURT_WIDTH / 2, CONFIG.COURT_HEIGHT - CONFIG.BORDER_WIDTH);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      },
+
+      drawPaddle(paddle) {
+        this.ctx.fillStyle = '#fff';
+        this.ctx.fillRect(
+          Math.round(paddle.x),
+          Math.round(paddle.y),
+          paddle.width,
+          paddle.height
+        );
+      },
+
+      drawBall(ball) {
+        if (!ball.active && Game.serveTimer > 0) {
+          // Blink the ball during serve delay
+          if (Math.floor(Game.serveTimer / 200) % 2 === 0) return;
+        }
+        this.ctx.fillStyle = '#fff';
+        const half = ball.size / 2;
+        this.ctx.fillRect(
+          Math.round(ball.x - half),
+          Math.round(ball.y - half),
+          ball.size,
+          ball.size
+        );
+      },
+
+      drawBitmapDigit(digit, x, y, cellSize) {
+        const pattern = DIGIT_PATTERNS[digit];
+        if (!pattern) return;
+        const ctx = this.ctx;
+        ctx.fillStyle = '#fff';
+        for (let row = 0; row < 5; row++) {
+          for (let col = 0; col < 3; col++) {
+            if (pattern[row * 3 + col]) {
+              ctx.fillRect(
+                x + col * (cellSize + 2),
+                y + row * (cellSize + 2),
+                cellSize,
+                cellSize
+              );
+            }
+          }
+        }
+      },
+
+      drawScore(left, right) {
+        const cellSize = 10;
+        const digitWidth = 3 * (cellSize + 2) - 2;
+        const digitSpacing = 12;
+        const topY = 30;
+
+        // Left score
+        const leftStr = left.toString();
+        const leftTotalWidth = leftStr.length * (digitWidth + digitSpacing) - digitSpacing;
+        let lx = CONFIG.COURT_WIDTH * 0.25 - leftTotalWidth / 2;
+        for (let i = 0; i < leftStr.length; i++) {
+          this.drawBitmapDigit(parseInt(leftStr[i]), lx, topY, cellSize);
+          lx += digitWidth + digitSpacing;
+        }
+
+        // Right score
+        const rightStr = right.toString();
+        const rightTotalWidth = rightStr.length * (digitWidth + digitSpacing) - digitSpacing;
+        let rx = CONFIG.COURT_WIDTH * 0.75 - rightTotalWidth / 2;
+        for (let i = 0; i < rightStr.length; i++) {
+          this.drawBitmapDigit(parseInt(rightStr[i]), rx, topY, cellSize);
+          rx += digitWidth + digitSpacing;
+        }
+      },
+
+      drawText(text, x, y, size, align) {
+        const ctx = this.ctx;
+        ctx.fillStyle = '#fff';
+        ctx.font = `${size}px "Courier New", "Lucida Console", monospace`;
+        ctx.textAlign = align || 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(text, x, y);
+      },
+
+      drawOverlay(title, subtitle) {
+        const ctx = this.ctx;
+        // Semi-transparent background
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
+        ctx.fillRect(0, 0, CONFIG.COURT_WIDTH, CONFIG.COURT_HEIGHT);
+
+        this.drawText(title, CONFIG.COURT_WIDTH / 2, CONFIG.COURT_HEIGHT / 2 - 30, 48);
+        if (subtitle) {
+          this.drawText(subtitle, CONFIG.COURT_WIDTH / 2, CONFIG.COURT_HEIGHT / 2 + 30, 20);
+        }
+      },
+
+      drawPauseButton() {
+        const ctx = this.ctx;
+        const bx = CONFIG.COURT_WIDTH / 2;
+        const by = CONFIG.BORDER_WIDTH + 24;
+        const barW = 4;
+        const barH = 14;
+        const gap = 5;
+        ctx.fillStyle = 'rgba(255,255,255,0.3)';
+        ctx.fillRect(bx - gap - barW, by - barH / 2, barW, barH);
+        ctx.fillRect(bx + gap, by - barH / 2, barW, barH);
+      },
+    };
+
+    // ============================================
+    // SECTION 7: GAME STATE MACHINE
+    // ============================================
+    const GameState = {
+      MENU: 'menu',
+      PLAYING: 'playing',
+      PAUSED: 'paused',
+      GAME_OVER: 'gameOver',
+    };
+
+    const Game = {
+      state: GameState.MENU,
+      mode: null,
+      scoreLeft: 0,
+      scoreRight: 0,
+      serveDirection: 1,
+      serveTimer: 0,
+      menuSelection: 0,
+      leftPaddle: null,
+      rightPaddle: null,
+      touchHintTimer: 0,
+
+      init() {
+        this.leftPaddle = createPaddle('left');
+        this.rightPaddle = createPaddle('right');
+      },
+
+      startGame(mode) {
+        this.mode = mode;
+        this.scoreLeft = 0;
+        this.scoreRight = 0;
+        this.leftPaddle.reset();
+        this.rightPaddle.reset();
+        this.serveDirection = Math.random() < 0.5 ? 1 : -1;
+        Ball.reset(this.serveDirection);
+        this.serveTimer = CONFIG.SERVE_DELAY_MS;
+        AI.reset();
+        this.touchHintTimer = mode === '2p' ? 3000 : 0;
+        this.state = GameState.PLAYING;
+        Sound.menuSelect();
+      },
+
+      scored(side) {
+        if (side === 'left') this.scoreLeft++;
+        else this.scoreRight++;
+        Sound.score();
+
+        if (this.scoreLeft >= CONFIG.WIN_SCORE || this.scoreRight >= CONFIG.WIN_SCORE) {
+          this.state = GameState.GAME_OVER;
+        } else {
+          // Serve toward the player who was scored on
+          this.serveDirection = side === 'left' ? -1 : 1;
+          Ball.reset(this.serveDirection);
+          this.serveTimer = CONFIG.SERVE_DELAY_MS;
+        }
+      },
+
+      returnToMenu() {
+        this.state = GameState.MENU;
+        this.menuSelection = 0;
+        Input.anyTapCallback = null;
+        Input.menuTapCallback = null;
+      },
+    };
+
+    // ============================================
+    // SECTION 8: GAME LOOP
+    // ============================================
+    let lastTimestamp = 0;
+    const FRAME_TIME = 1000 / CONFIG.TARGET_FPS;
+
+    function gameLoop(timestamp) {
+      if (lastTimestamp === 0) lastTimestamp = timestamp;
+      const deltaTime = timestamp - lastTimestamp;
+      lastTimestamp = timestamp;
+
+      const dt = Math.min(deltaTime / FRAME_TIME, 3);
+
+      update(dt, deltaTime);
+      render();
+
+      requestAnimationFrame(gameLoop);
+    }
+
+    function update(dt, deltaMs) {
+      switch (Game.state) {
+        case GameState.MENU:
+          updateMenu();
+          break;
+
+        case GameState.PLAYING:
+          updatePlaying(dt, deltaMs);
+          break;
+
+        case GameState.PAUSED:
+          updatePaused();
+          break;
+
+        case GameState.GAME_OVER:
+          updateGameOver();
+          break;
+      }
+    }
+
+    // --- Menu ---
+    function updateMenu() {
+      // Keyboard navigation
+      if (Input.consumeKey('ArrowUp') || Input.consumeKey('KeyW')) {
+        Game.menuSelection = 0;
+      }
+      if (Input.consumeKey('ArrowDown') || Input.consumeKey('KeyS')) {
+        Game.menuSelection = 1;
+      }
+      if (Input.consumeKey('Enter') || Input.consumeKey('Space')) {
+        Game.startGame(Game.menuSelection === 0 ? '1p' : '2p');
+      }
+
+      // Touch/mouse handled via callback
+      Input.menuTapCallback = (x, y) => {
+        const cx = CONFIG.COURT_WIDTH / 2;
+        const opt1Y = CONFIG.COURT_HEIGHT / 2 + 10;
+        const opt2Y = CONFIG.COURT_HEIGHT / 2 + 60;
+        const hitH = 35;
+
+        if (y > opt1Y - hitH && y < opt1Y + hitH && x > cx - 200 && x < cx + 200) {
+          Game.startGame('1p');
+        } else if (y > opt2Y - hitH && y < opt2Y + hitH && x > cx - 200 && x < cx + 200) {
+          Game.startGame('2p');
+        }
+      };
+    }
+
+    // --- Playing ---
+    function updatePlaying(dt, deltaMs) {
+      Input.menuTapCallback = null;
+      Input.anyTapCallback = null;
+
+      // Touch hint timer
+      if (Game.touchHintTimer > 0) {
+        Game.touchHintTimer -= deltaMs;
+      }
+
+      // Serve delay
+      if (Game.serveTimer > 0) {
+        Game.serveTimer -= deltaMs;
+        if (Game.serveTimer <= 0) {
+          Game.serveTimer = 0;
+          Ball.active = true;
+        }
+        updatePaddleInput(dt);
+        if (Game.mode === '1p') {
+          AI.update(Ball, Game.rightPaddle);
+        }
+        return;
+      }
+
+      // Pause check
+      if (Input.consumeKey('Escape')) {
+        Game.state = GameState.PAUSED;
+        return;
+      }
+
+      // Update paddles
+      updatePaddleInput(dt);
+      if (Game.mode === '1p') {
+        AI.update(Ball, Game.rightPaddle);
+      }
+
+      // Update ball with sub-stepping for consistent physics
+      const steps = Math.max(1, Math.round(dt));
+      for (let i = 0; i < steps; i++) {
+        Ball.update();
+
+        checkPaddleCollision(Ball, Game.leftPaddle);
+        checkPaddleCollision(Ball, Game.rightPaddle);
+
+        // Scoring
+        if (Ball.x < -Ball.size) {
+          Game.scored('right');
+          break;
+        }
+        if (Ball.x > CONFIG.COURT_WIDTH + Ball.size) {
+          Game.scored('left');
+          break;
+        }
+      }
+    }
+
+    function updatePaddleInput(dt) {
+      // Left paddle - always player controlled
+      if (Input.leftPaddleTarget !== null) {
+        Game.leftPaddle.moveToward(Input.leftPaddleTarget);
+      }
+      if (Input.isUp('left')) Game.leftPaddle.moveBy(-CONFIG.PADDLE_SPEED * dt);
+      if (Input.isDown('left')) Game.leftPaddle.moveBy(CONFIG.PADDLE_SPEED * dt);
+
+      // Right paddle - player in 2P, AI handled elsewhere in 1P
+      if (Game.mode === '2p') {
+        if (Input.rightPaddleTarget !== null) {
+          Game.rightPaddle.moveToward(Input.rightPaddleTarget);
+        }
+        if (Input.isUp('right')) Game.rightPaddle.moveBy(-CONFIG.PADDLE_SPEED * dt);
+        if (Input.isDown('right')) Game.rightPaddle.moveBy(CONFIG.PADDLE_SPEED * dt);
+      }
+    }
+
+    // --- Paused ---
+    function updatePaused() {
+      Input.menuTapCallback = null;
+      Input.anyTapCallback = (x, y) => {
+        Game.state = GameState.PLAYING;
+        Input.anyTapCallback = null;
+      };
+      if (Input.consumeKey('Escape') || Input.consumeKey('Enter') || Input.consumeKey('Space')) {
+        Game.state = GameState.PLAYING;
+        Input.anyTapCallback = null;
+      }
+    }
+
+    // --- Game Over ---
+    function updateGameOver() {
+      Input.menuTapCallback = null;
+      Input.anyTapCallback = (x, y) => {
+        Game.returnToMenu();
+      };
+      // Any key returns to menu
+      for (const code of ['Enter', 'Space', 'Escape', 'KeyW', 'KeyS', 'ArrowUp', 'ArrowDown']) {
+        if (Input.consumeKey(code)) {
+          Game.returnToMenu();
+          return;
+        }
+      }
+    }
+
+    // --- Render ---
+    function render() {
+      Renderer.beginFrame();
+
+      switch (Game.state) {
+        case GameState.MENU:
+          renderMenu();
+          break;
+
+        case GameState.PLAYING:
+          renderPlaying();
+          break;
+
+        case GameState.PAUSED:
+          renderPlaying();
+          Renderer.drawOverlay('PAUSED', 'Tap or press ESC to resume');
+          break;
+
+        case GameState.GAME_OVER:
+          renderGameOver();
+          break;
+      }
+
+      Renderer.endFrame();
+    }
+
+    function renderMenu() {
+      const cx = CONFIG.COURT_WIDTH / 2;
+      const cy = CONFIG.COURT_HEIGHT / 2;
+
+      // Title
+      Renderer.drawText('P O N G', cx, cy - 120, 64);
+
+      // Decorative line
+      const ctx = Renderer.ctx;
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(cx - 150, cy - 70);
+      ctx.lineTo(cx + 150, cy - 70);
+      ctx.stroke();
+
+      // Options
+      const opt1Y = cy + 10;
+      const opt2Y = cy + 60;
+      const arrowX = cx - 150;
+
+      // Selection arrow
+      if (Game.menuSelection === 0) {
+        Renderer.drawText('\u25B6', arrowX, opt1Y, 24);
+      } else {
+        Renderer.drawText('\u25B6', arrowX, opt2Y, 24);
+      }
+
+      Renderer.drawText('1 PLAYER  vs  CPU', cx, opt1Y, 28);
+      Renderer.drawText('2 PLAYERS', cx, opt2Y, 28);
+
+      // Controls hint
+      Renderer.drawText('Tap to select  |  Arrow Keys + Enter', cx, cy + 150, 16);
+      Renderer.drawText('P1: W/S  |  P2: \u2191/\u2193', cx, cy + 180, 16);
+    }
+
+    function renderPlaying() {
+      Renderer.drawCourt();
+      Renderer.drawScore(Game.scoreLeft, Game.scoreRight);
+      Renderer.drawPaddle(Game.leftPaddle);
+      Renderer.drawPaddle(Game.rightPaddle);
+      Renderer.drawBall(Ball);
+      Renderer.drawPauseButton();
+
+      // Touch zone hints for 2P mode
+      if (Game.touchHintTimer > 0) {
+        const alpha = Math.min(1, Game.touchHintTimer / 1000) * 0.3;
+        const ctx = Renderer.ctx;
+        ctx.fillStyle = `rgba(255,255,255,${alpha})`;
+        ctx.font = '24px "Courier New", monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('P1', CONFIG.COURT_WIDTH * 0.25, CONFIG.COURT_HEIGHT / 2);
+        ctx.fillText('P2', CONFIG.COURT_WIDTH * 0.75, CONFIG.COURT_HEIGHT / 2);
+
+        // Divider hint
+        ctx.strokeStyle = `rgba(255,255,255,${alpha * 0.5})`;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 8]);
+        ctx.beginPath();
+        ctx.moveTo(CONFIG.COURT_WIDTH / 2, CONFIG.COURT_HEIGHT * 0.3);
+        ctx.lineTo(CONFIG.COURT_WIDTH / 2, CONFIG.COURT_HEIGHT * 0.7);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      // Pause touch zone (top center)
+      handlePauseTouchZone();
+    }
+
+    function handlePauseTouchZone() {
+      // Check for touch in pause button area during touchstart
+      // This is handled by overriding anyTapCallback temporarily — but for simplicity
+      // we detect it in the input system by checking touch coords
+    }
+
+    function renderGameOver() {
+      Renderer.drawCourt();
+      Renderer.drawScore(Game.scoreLeft, Game.scoreRight);
+      Renderer.drawPaddle(Game.leftPaddle);
+      Renderer.drawPaddle(Game.rightPaddle);
+
+      let winner;
+      if (Game.scoreLeft >= CONFIG.WIN_SCORE) {
+        winner = 'PLAYER 1 WINS!';
+      } else if (Game.mode === '1p') {
+        winner = 'CPU WINS!';
+      } else {
+        winner = 'PLAYER 2 WINS!';
+      }
+
+      Renderer.drawOverlay(winner, 'Tap or press any key for menu');
+    }
+
+    // ============================================
+    // SECTION 9: PAUSE VIA TOUCH (top center tap)
+    // ============================================
+    // Intercept touches in playing state for pause area
+    (function setupPauseTouchZone() {
+      const origHandleTouch = Input.handleTouch.bind(Input);
+      Input.handleTouch = function(e) {
+        if (Game.state === GameState.PLAYING && e.type === 'touchstart') {
+          for (const touch of e.changedTouches) {
+            const logical = Renderer.screenToLogical(touch.clientX, touch.clientY);
+            const cx = CONFIG.COURT_WIDTH / 2;
+            const pauseZoneW = 60;
+            const pauseZoneH = 40;
+            if (logical.x > cx - pauseZoneW && logical.x < cx + pauseZoneW &&
+                logical.y < CONFIG.BORDER_WIDTH + pauseZoneH) {
+              e.preventDefault();
+              Game.state = GameState.PAUSED;
+              return;
+            }
+          }
+        }
+        origHandleTouch(e);
+      };
+    })();
+
+    // ============================================
+    // SECTION 10: INITIALIZATION
+    // ============================================
+    function init() {
+      Renderer.init();
+      Game.init();
+      Input.init();
+      lastTimestamp = 0;
+      requestAnimationFrame(gameLoop);
+    }
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', init);
+    } else {
+      init();
+    }
+  </script>
+</body>
+</html>
